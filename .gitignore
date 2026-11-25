@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+
+# macOS
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Development cache
+.ruff_cache/
+.pytest_cache/
+
+# Environment variables
+.env
+.env.*
+

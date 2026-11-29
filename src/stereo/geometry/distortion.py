@@ -44,4 +44,4 @@ def distort_normalized_points(
     if (
         normalized_points.ndim == 0
         or normalized_points.shape[-1] != 2
-    )
+    ):

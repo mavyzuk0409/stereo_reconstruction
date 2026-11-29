@@ -33,7 +33,7 @@ def exif_array_orientation(image: np.ndarray, orientation: int) -> np.ndarray:
     raise ValueError(f"Invalid EXIF orientation: {orientation}")
 
 
-def read_rpg(path: str | Path) -> tuple[np.ndarray, dict]:
+def read_rgb(path: str | Path) -> tuple[np.ndarray, dict]:
 
     path = Path(path)
 

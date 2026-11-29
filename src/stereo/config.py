@@ -16,7 +16,3 @@ RIGHT_IMAGE = STEREO_DIR / "view2.JPG"
 # Checkerboard parameters
 BOARD_INNER = (9, 6)
 SQUARE_SIZE_MM = 25.0
-
-# Imagev processing parameters
-DETECTION_LONG_EDGE = 1800
-PROCESS_LONG_EDGE = None

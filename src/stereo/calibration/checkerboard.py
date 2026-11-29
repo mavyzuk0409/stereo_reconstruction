@@ -10,7 +10,10 @@ class BoardOrientationError(ValueError):
     """Indicate a failed checkerboard orientation estimate."""
 
 
-def board_object_points(board_inner: tuple[int, int], square_size_mm: float) -> np.ndarray:
+def board_object_points(
+    board_inner: tuple[int, int],
+    square_size_mm: float,
+) -> np.ndarray:
     """Generate planar checkerboard object points.
 
     Parameters
@@ -166,7 +169,11 @@ def orient_board_corners(
 
 
 def detect_board(
-    image: np.ndarray, board_inner: tuple[int, int], *, min_contrast: float = 12.0
+    image: np.ndarray,
+    board_inner: tuple[int, int],
+    *,
+    min_contrast: float,
+    refine_subpixel: bool = True,
 ) -> np.ndarray | None:
     """Detect ordered checkerboard image points.
 

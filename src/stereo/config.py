@@ -21,3 +21,10 @@ SQUARE_SIZE_MM = 25.0
 # Checkerboard orientation and corner refinement
 BOARD_MIN_CONTRAST = 12.0
 BOARD_REFINE_SUBPIXEL = True
+
+# Capture cnsistency thresholds
+FOCAL_LENGHTH_TOLERANCE_MM = 0.5
+DIGITAL_ZOOM_TOLERANCE = 0.01
+
+# Minimum number of valid calibration views
+MIN_CALIBRATION_VIEWS = 5

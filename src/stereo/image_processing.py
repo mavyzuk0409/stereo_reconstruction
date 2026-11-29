@@ -3,7 +3,9 @@
 import numpy as np
 
 
-def rgb_to_gray(image: np.ndarray) -> np.ndarray:
+def rgb_to_gray(
+    image: np.ndarray,
+) -> np.ndarray:
     """Convert an RGB image to a grayscale image.
 
     Parameters
@@ -45,7 +47,11 @@ def rgb_to_gray(image: np.ndarray) -> np.ndarray:
     return gray_image
 
 
-def bilinear(image: np.ndarray, u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def bilinear(
+    image: np.ndarray,
+    u: np.ndarray,
+    v: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
     """Sample an image using bilinear interpolation.
 
     Parameters

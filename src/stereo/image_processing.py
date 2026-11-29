@@ -41,7 +41,6 @@ def rgb_to_gray(
     green = image[:, :, 1]
     blue = image[:, :, 2]
 
-    # uint8に変換しない．
     gray_image = 0.299 * red + 0.587 * green + 0.114 * blue
 
     return gray_image
@@ -78,7 +77,6 @@ def bilinear(
 
     u, v = np.broadcast_arrays(np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64))
 
-    # 2. Valid coordinates
     valid_mask = (
         np.isfinite(u) & np.isfinite(v) & (u >= 0) & (u <= width - 1) & (v >= 0) & (v <= height - 1)
     )

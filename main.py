@@ -4,9 +4,6 @@ import argparse
 from datetime import datetime
 from pathlib import Path
 
-from stereo.calibration.session import (
-    collect_calibration_points as _collect_calibration_points,  # noqa: F401
-)
 from stereo.config import OUTPUT_DIR
 from stereo.pipeline import Settings, run_reconstruction
 from stereo.visualization.viewer import show_cloud

@@ -89,49 +89,139 @@ def test_coincident_cameras_have_no_epipolar_line():
         epipolar_matrices(np.eye(3), np.zeros(3), np.eye(3), np.eye(3))
 
 
-def test_calibrated_parallel_geometry():
-    theta = 0.1
-    right_rotation = np.array(
-        [
-            [np.cos(theta), 0, np.sin(theta)],
-            [0, 1, 0],
-            [-np.sin(theta), 0, np.cos(theta)],
-        ]
+def test_rectified_frames_share_axes_and_a_horizontal_baseline():
+    """The right center is (3, 4, 0) mm in the left frame, so b = 5 mm."""
+    R21 = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    t21 = np.array([[4], [-3], [0]])
+    left, right, baseline = rectifying_rotations(R21, t21)
+    assert baseline == 5
+    np.testing.assert_allclose(
+        left, [[0.6, 0.8, 0], [-0.8, 0.6, 0], [0, 0, 1]], rtol=0, atol=1e-15
     )
-    poses = [
-        (np.eye(3), np.zeros(3)),
-        (right_rotation, -right_rotation @ np.array([95.0, 12.0, 4.0])),
-    ]
-    rotation, translation = relative_pose(*poses)
-    left_rect, right_rect, baseline = rectifying_rotations(rotation, translation)
+    np.testing.assert_allclose(right @ R21, left, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(right @ t21.ravel(), [-5, 0, 0], rtol=0, atol=1e-15)
+    for rotation in (left, right):
+        np.testing.assert_allclose(rotation @ rotation.T, np.eye(3), rtol=0, atol=1e-15)
+        assert np.linalg.det(rotation) == pytest.approx(1, rel=0, abs=1e-15)
+
+
+@pytest.mark.parametrize(
+    "rotation, translation, reason",
+    [
+        (np.eye(3), [0, 0, 0], "distinct"),
+        (np.eye(3), [0, 0, -5], "common image plane"),
+        (np.diag([1, -1, -1]), [-5, 0, 0], "common image plane"),
+    ],
+    ids=["coincident-centers", "forward-baseline", "opposing-axes"],
+)
+def test_undefined_rectified_orientation(rotation, translation, reason):
+    with pytest.raises(ValueError, match=reason):
+        rectifying_rotations(rotation, np.array(translation))
+
+
+def test_rectification_maps_epipolar_lines_to_rows():
+    """Transform Eq. (15.23) into b (v_R - v_L) / fy = 0 for ideal pixels."""
+    R21 = np.array([[1, 0, 0], [0, 0.8, -0.6], [0, 0.6, 0.8]])
+    t21 = np.array([-5.0, 0, 0])
+    K = np.array([[1000, 0, 60], [0, 800, 40], [0, 0, 1]])
+    E, F = epipolar_matrices(R21, t21, K, K)
+    assert np.linalg.matrix_rank(E) == 2
+    left, right, baseline = rectifying_rotations(R21, t21)
+    # The optical axes sum to (0, 0.6, 1.8) in the left camera.
+    np.testing.assert_allclose(
+        left[2], np.array([0, 1, 3]) / np.sqrt(10), rtol=0, atol=1e-15
+    )
+    # Each homography maps rectified pixels back to ideal original pixels.
+    K_inv = np.linalg.inv(K)
+    H_left = K @ left.T @ K_inv
+    H_right = K @ right.T @ K_inv
+    expected = baseline / K[1, 1] * np.array([[0, 0, 0], [0, 0, 1], [0, -1, 0]])
+    np.testing.assert_allclose(H_right.T @ F @ H_left, expected, rtol=0, atol=1e-14)
+
+
+def test_calibrated_parallel_geometry():
+    """Eqs. (15.36) and (15.38) give equal rows and d = fx b / Z_rect."""
+    R21 = np.array([[0.8, 0, 0.6], [0, 1, 0], [-0.6, 0, 0.8]])
+    t21 = -R21 @ np.array([95.0, 12.0, 4.0])
+    left_rect, right_rect, baseline = rectifying_rotations(R21, t21)
     K = np.array([[1000.0, 0, 60], [0, 1020.0, 40], [0, 0, 1]])
+    rectified_K = np.array([[800.0, 0, 70], [0, 810.0, 50], [0, 0, 1]])
     distortion = np.array([0.15, -0.03, 0.002, -0.003, 0.02])
     points = np.array([[10.0, 0, 700], [100.0, 20, 900], [30.0, -40, 800]])
-    essential, fundamental = epipolar_matrices(rotation, translation, K, K)
-    assert np.linalg.matrix_rank(essential) == 2
-    undistorted = [project_points(points, K, np.zeros(5), *pose) for pose in poses]
-    left_h, right_h = [np.column_stack((p, np.ones(len(p)))) for p in undistorted]
+    observed_left = project_points(points, K, distortion, np.eye(3), np.zeros(3))
+    observed_right = project_points(points, K, distortion, R21, t21)
+    left = rectify_points(observed_left, K, distortion, left_rect, rectified_K)
+    right = rectify_points(observed_right, K, distortion, right_rect, rectified_K)
+
+    X, Y, Z = (points @ left_rect.T).T
+    # The 1e-12 normalized residual is scaled by focal length and rotation.
+    np.testing.assert_allclose(left[:, 0], 800 * X / Z + 70, rtol=0, atol=1e-8)
     np.testing.assert_allclose(
-        np.sum((left_h @ fundamental.T) * right_h, axis=1), 0, atol=1e-10
+        right[:, 0], 800 * (X - baseline) / Z + 70, rtol=0, atol=1e-8
     )
-    rectified = []
-    for pose, rect in zip(poses, (left_rect, right_rect), strict=True):
-        pixels = project_points(points, K, distortion, *pose)
-        rectified.append(rectify_points(pixels, K, distortion, rect, K))
-    left, right = rectified
-    np.testing.assert_allclose(left[:, 1], right[:, 1], atol=1e-8)
-    depth = disparity_to_depth(left[:, 0] - right[:, 0], K[0, 0], baseline)
-    recovered = backproject(left[:, 0], left[:, 1], depth, K)
+    for view in (left, right):
+        np.testing.assert_allclose(view[:, 1], 810 * Y / Z + 50, rtol=0, atol=1e-8)
+
+    disparity = left[:, 0] - right[:, 0]
+    assert np.all(disparity > 0)
+    depth = disparity_to_depth(disparity, rectified_K[0, 0], baseline)
+    recovered = backproject(left[:, 0], left[:, 1], depth, rectified_K)
     np.testing.assert_allclose(
-        to_world(recovered, left_rect, np.zeros(3)), points, atol=1e-4
+        to_world(recovered, left_rect, np.zeros(3)), points, rtol=0, atol=1e-4
     )
 
 
-def test_identity_rectification_preserves_real_samples(real_rgb):
-    patch = real_rgb[321:331, 1012:1030]
-    actual, valid = rectify_image(patch, np.eye(3), np.zeros(5), np.eye(3), np.eye(3))
-    np.testing.assert_array_equal(actual, patch)
+def test_identity_rectification_includes_all_edges(real_rgb):
+    """Nonzero principal point, inexact reciprocal focal length and a partial strip."""
+    patch = real_rgb[321:388, 1012:1021]
+    K = np.array([[10.0, 0, 3], [0, 10.0, 31], [0, 0, 1]])
+    actual, valid = rectify_image(patch, K, np.zeros(5), np.eye(3), K)
+    np.testing.assert_array_equal(actual, patch, strict=True)
+    assert valid.shape == patch.shape[:2] and valid.dtype == np.bool_
     assert valid.all()
+
+
+def test_outside_samples_are_not_clamped_to_the_edge(real_rgb):
+    patch = real_rgb[321:328, 1012:1021]
+    rectified_K = np.eye(3)
+    rectified_K[0, 2] = 1e-6
+    image, valid = rectify_image(patch, np.eye(3), np.zeros(5), np.eye(3), rectified_K)
+    assert not valid[:, 0].any()
+    assert valid[:, 1:].all()
+    assert not image[:, 0].any()
+
+
+def test_pixel_and_image_maps_are_inverse_at_a_subpixel_location(real_rgb):
+    """A quarter turn maps ray (1/2, 0, 1) to (0, 1/2, 1)."""
+    patch = real_rgb[321:328, 1012:1021]
+    rotation = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    K = np.array([[4, 0, 1], [0, 8, 2], [0, 0, 1]])
+    rectified_K = np.diag([2, 2, 1])
+    distortion = np.array([1.0, 0, 0.25, 0, 0])
+    # The original ray distorts to (5/8, 1/16), i.e. pixel (3.5, 2.5).
+    pixel = np.array([[[3.5, 2.5]]])
+    actual = rectify_points(pixel, K, distortion, rotation, rectified_K)
+    np.testing.assert_allclose(actual, [[0, 1]], rtol=0, atol=1e-11)
+
+    image, valid = rectify_image(patch, K, distortion, rotation, rectified_K)
+    assert valid[1, 0]
+    expected = np.rint(patch[2:4, 3:5].mean(axis=(0, 1)))
+    np.testing.assert_array_equal(image[1, 0], expected)
+
+
+def test_rays_on_or_behind_the_camera_plane(real_rgb):
+    """A quarter turn about Y makes the original ray depth 4 - u_rect."""
+    patch = real_rgb[321:326, 1012:1021]
+    K = np.array([[1, 0, 4], [0, 1, 2], [0, 0, 1]])
+    rotation = np.array([[0, 0, -1], [0, 1, 0], [1, 0, 0]])
+    with np.errstate(divide="raise", invalid="raise"):
+        image, valid = rectify_image(patch, K, np.zeros(5), rotation, K)
+    assert valid[:, :4].all()
+    assert not valid[:, 4:].any()
+    assert not image[:, 4:].any()
+    for u in (3, 4):
+        with pytest.raises(ValueError, match="positive depth"):
+            rectify_points(np.array([[u, 2]]), K, np.zeros(5), rotation, K)
 
 
 def test_metric_units_and_invalid_depth():

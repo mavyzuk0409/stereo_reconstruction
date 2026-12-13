@@ -24,11 +24,3 @@ __pycache__/
 output/
 *.nbc
 *.nbi
-
-# AI Agent
-.agents/
-.codex/
-.claude/
-AGENTS.md
-SKILL.md
-CLAUDE.md

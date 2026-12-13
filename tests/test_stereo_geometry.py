@@ -3,9 +3,9 @@
 import numpy as np
 import pytest
 
-from stereo.calibration.extrinsic import epipolar_matrices, relative_pose
+from stereo.calibration.extrinsic import epipolar_matrices, estimate_pose, relative_pose
 from stereo.evaluation.metrics import error_metrics
-from stereo.evaluation.reprojection import project_points
+from stereo.evaluation.reprojection import compute_reprojection_errors, project_points
 from stereo.geometry.depth import disparity_to_depth
 from stereo.geometry.pointcloud import backproject, to_world
 from stereo.geometry.rectification import (
@@ -14,6 +14,79 @@ from stereo.geometry.rectification import (
     rectifying_rotations,
 )
 from stereo.matching.disparity_range import disparity_range
+
+
+@pytest.mark.integration
+def test_estimate_pose_on_calibration_views(calibration_data, intrinsic_result):
+    """Refit each measured view with K and lens coefficients held fixed."""
+    world, observed, size, _ = calibration_data
+    K, distortion, rotations, translations, _ = intrinsic_result
+    _, reference = compute_reprojection_errors(
+        world, observed, K, distortion, rotations, translations
+    )
+
+    errors = []
+    for points, pixels in zip(world, observed, strict=True):
+        R, t = estimate_pose(points, pixels, K, distortion)
+        assert R.shape == (3, 3) and t.shape == (3,)
+        np.testing.assert_allclose(R.T @ R, np.eye(3), rtol=0, atol=1e-12)
+        assert np.linalg.det(R) == pytest.approx(1.0, rel=0, abs=1e-12)
+        predicted = project_points(points, K, distortion, R, t)
+        residuals = predicted - pixels.reshape(-1, 2)
+        errors.append(np.sqrt(np.mean(np.sum(residuals**2, axis=1))))
+
+    # Allow one float32 pixel-coordinate step at the image's largest dimension.
+    np.testing.assert_allclose(
+        errors, reference, rtol=0, atol=np.spacing(np.float32(max(size)))
+    )
+
+
+def test_relative_pose_eliminates_the_board_frame():
+    """Quarter turns about different axes expose reversed multiplication order."""
+    R1 = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    R2 = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    t1 = np.array([2.0, 3.0, 10.0])
+    t2 = np.array([-5.0, 1.0, 12.0])
+    R21, t21 = relative_pose((R1, t1[:, None]), (R2, t2))
+
+    world = np.array([[0, 0, 0], [1, 2, 3], [-2, 1, 4], [0, 0, 1]])
+    left = world @ R1.T + t1
+    right = world @ R2.T + t2
+    assert t21.shape == (3,)
+    np.testing.assert_array_equal(left @ R21.T + t21, right)
+
+    # In the right frame t21 is the position of the left optical center.
+    center_left = -R1.T @ t1
+    center_right = -R2.T @ t2
+    np.testing.assert_array_equal(t21, R2 @ (center_left - center_right))
+
+
+def test_epipolar_constraints_with_distinct_intrinsics():
+    """Check the signed cross product and both coordinate systems in §15-1-3."""
+    rotation = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    translation = np.array([-6.0, 2.0, 1.0])
+    left_K = np.array([[80.0, 0, 30], [0, 96, 40], [0, 0, 1]])
+    right_K = np.array([[90.0, 0, 80], [0, 108, 60], [0, 0, 1]])
+    E, F = epipolar_matrices(rotation, translation, left_K, right_K)
+
+    # The same point is (2, 1, 8) on the left and (-7, 4, 9) on the right.
+    left_ray = np.array([2, 1, 8]) / 8
+    right_ray = np.array([-7, 4, 9]) / 9
+    np.testing.assert_array_equal(
+        E @ left_ray, np.cross(translation, rotation @ left_ray)
+    )
+    assert abs(right_ray @ E @ left_ray) < 1e-14
+    assert np.linalg.matrix_rank(E) == np.linalg.matrix_rank(F) == 2
+
+    left_pixel = np.array([50, 52, 1])
+    right_pixel = np.array([10, 108, 1])
+    np.testing.assert_allclose(right_K.T @ F @ left_K, E, rtol=0, atol=1e-14)
+    assert abs(right_pixel @ F @ left_pixel) < 1e-14
+
+
+def test_coincident_cameras_have_no_epipolar_line():
+    with pytest.raises(ValueError, match="baseline"):
+        epipolar_matrices(np.eye(3), np.zeros(3), np.eye(3), np.eye(3))
 
 
 def test_calibrated_parallel_geometry():

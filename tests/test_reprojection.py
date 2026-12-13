@@ -1,192 +1,101 @@
-"""Test camera projection and reprojection error calculations."""
+"""Check projection geometry, point weighting and measured camera residuals."""
 
 import numpy as np
 import pytest
 
-from stereo.evaluation.reprojection import (
-    compute_reprojection_errors,
-    project_points,
-)
+from stereo.evaluation.reprojection import compute_reprojection_errors, project_points
+
+# Distinct focal lengths and principal coordinates expose swaps of u and v.
+K = np.array([[100.0, 0.0, 50.0], [0.0, 120.0, 60.0], [0.0, 0.0, 1.0]])
+NO_DISTORTION = np.zeros(5)
 
 
-def test_project_points() -> None:
-    """Verify perspective projection against an analytical result."""
-    object_points = np.array([[2.0, 4.0, 10.0]])
+def test_project_points():
+    """(2, 4, 20) in the camera gives (0.1, 0.2) before pixel scaling."""
+    world = np.array([[2, 4, 10]], dtype=np.float32)
+    pixels = project_points(world, K, NO_DISTORTION, np.eye(3), np.array([0, 0, 10]))
+    np.testing.assert_array_equal(pixels, np.array([[60.0, 84.0]]), strict=True)
 
-    camera_matrix = np.array(
-        [
-            [100.0, 0.0, 50.0],
-            [0.0, 120.0, 60.0],
-            [0.0, 0.0, 1.0],
-        ]
-    )
 
-    distortion_coefficients = np.zeros(5)
+def test_world_to_camera_rotation_precedes_translation():
+    """A quarter-turn about Y maps (X, Y, Z) to (Z, Y, -X)."""
+    R = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+    t = np.array([[1], [-2], [10]])
+    world = np.array([[2, 4, 3], [0, 2, 0]])
 
-    rotation = np.eye(3)
-    translation = np.array([0.0, 0.0, 10.0])
+    # Camera points are (4, 2, 8) and (1, 0, 10), with different depths.
+    pixels = project_points(world, K, NO_DISTORTION, R, t)
+    np.testing.assert_array_equal(pixels, [[100, 90], [60, 60]])
 
-    expected = np.array([[60.0, 84.0]])
 
-    actual = project_points(
-        object_points,
-        camera_matrix,
-        distortion_coefficients,
-        rotation,
-        translation,
-    )
-
+def test_distortion_acts_on_normalized_coordinates():
+    """Both points lie on one ray. At (0.3, 0.4), 1 + k1 r² = 1.125."""
+    world = np.array([[3, 4, 10], [6, 8, 20]])
+    coefficients = np.array([0.5, 0, 0, 0, 0])
+    pixels = project_points(world, K, coefficients, np.eye(3), np.zeros(3))
     np.testing.assert_allclose(
-        actual,
-        expected,
-        rtol=0.0,
-        atol=1e-12,
+        pixels, [[83.75, 114.0], [83.75, 114.0]], rtol=0, atol=2 * np.spacing(114.0)
     )
 
 
-def test_project_points_rejects_nonpositive_depth() -> None:
-    """Reject points outside the valid camera depth domain."""
-    object_points = np.array([[0.0, 0.0, 0.0]])
+@pytest.mark.parametrize("offset", [-1, -2])
+def test_nonpositive_camera_depth_rejects_entire_view(offset):
+    world = np.array([[1, 2, 5], [1, 2, 1]])
+    with pytest.raises(ValueError, match="Non-positive camera depth"):
+        project_points(world, K, NO_DISTORTION, np.eye(3), np.array([0, 0, offset]))
 
-    camera_matrix = np.eye(3)
-    distortion_coefficients = np.zeros(5)
 
-    rotation = np.eye(3)
-    translation = np.zeros(3)
+@pytest.mark.parametrize("last_pixel, second_sse", [([50, 60], 0), ([44, 68], 100)])
+def test_reprojection_rmse(last_pixel, second_sse):
+    """Weight every measured point equally, including exact matches."""
+    world = [np.array([[2, 4, 10]]), np.array([[1, 2, 10], [0, 0, 10]])]
+    observed = [np.array([[[63, 88]]]), np.array([[60, 84], last_pixel])]
+    translations = np.array([[0, 0, 10], [0, 0, 0]])
 
-    with pytest.raises(ValueError, match="Non-positive"):
-        project_points(
-            object_points,
-            camera_matrix,
-            distortion_coefficients,
-            rotation,
-            translation,
+    overall, per_view = compute_reprojection_errors(
+        world, observed, K, NO_DISTORTION, [np.eye(3), np.eye(3)], translations
+    )
+
+    # First view: (3, 4). Second view: one exact match and (0, 0) or (-6, 8).
+    np.testing.assert_array_equal(per_view, [5, np.sqrt(second_sse / 2)])
+    assert overall == np.sqrt((25 + second_sse) / 3)
+
+
+@pytest.mark.parametrize(
+    "observed",
+    [
+        np.array([[50, 60]]),  # Would broadcast across two different points.
+        np.array([[[50], [60]], [[60], [84]]]),  # Wrong location of singleton axis.
+        np.array([[50, 60], [np.nan, 84]]),
+    ],
+)
+def test_invalid_correspondences_identify_the_view(observed):
+    world = np.array([[0, 0, 10], [1, 2, 10]])
+    with pytest.raises(ValueError, match="View 0"):
+        compute_reprojection_errors(
+            [world], [observed], K, NO_DISTORTION, [np.eye(3)], [np.zeros(3)]
         )
 
 
-def test_reprojection_rmse() -> None:
-    """Verify global RMSE for views with unequal point counts."""
-    camera_matrix = np.array(
-        [
-            [100.0, 0.0, 50.0],
-            [0.0, 120.0, 60.0],
-            [0.0, 0.0, 1.0],
-        ]
-    )
-
-    distortion_coefficients = np.zeros(5)
-
-    rotation_matrices = np.repeat(
-        np.eye(3)[None, ...],
-        2,
-        axis=0,
-    )
-
-    translation_vectors = np.array(
-        [
-            [0.0, 0.0, 10.0],
-            [0.0, 0.0, 10.0],
-        ]
-    )
-
-    object_points = [
-        np.array([[2.0, 4.0, 10.0]]),
-        np.array(
-            [
-                [2.0, 4.0, 10.0],
-                [0.0, 0.0, 10.0],
-            ]
-        ),
-    ]
-
-    image_points = [
-        np.array([[63.0, 88.0]]),
-        np.array(
-            [
-                [60.0, 84.0],
-                [50.0, 60.0],
-            ]
-        ),
-    ]
-
-    expected_per_view = np.array([5.0, 0.0])
-
-    # The global RMSE must weight all observed points
-    # equally rather than averaging individual view RMSEs.
-    expected_global = np.sqrt(25.0 / 3.0)
-
-    global_rmse, per_view_rmse = compute_reprojection_errors(
-        object_points,
-        image_points,
-        camera_matrix,
-        distortion_coefficients,
-        rotation_matrices,
-        translation_vectors,
-    )
-
-    assert global_rmse == pytest.approx(
-        expected_global,
-        rel=0.0,
-        abs=1e-12,
-    )
-
-    np.testing.assert_allclose(
-        per_view_rmse,
-        expected_per_view,
-        rtol=0.0,
-        atol=1e-12,
-    )
+def test_missing_pose_cannot_silently_remove_a_view():
+    world = [np.array([[0, 0, 10]])] * 2
+    observed = [np.array([[50, 60]])] * 2
+    with pytest.raises(ValueError):
+        compute_reprojection_errors(
+            world, observed, K, NO_DISTORTION, [np.eye(3)], [np.zeros(3)]
+        )
 
 
 @pytest.mark.integration
-def test_reprojection_errors_match_opencv(
-    calibration_data,
-    intrinsic_result,
-) -> None:
-    """Compare scratch reprojection RMSE with OpenCV."""
-    object_points, image_points, _, _ = calibration_data
-
-    (
-        camera_matrix,
-        distortion_coefficients,
-        rotation_matrices,
-        translation_vectors,
-        opencv_rmse_px,
-    ) = intrinsic_result
-
-    global_rmse_px, per_view_rmse_px = compute_reprojection_errors(
-        object_points,
-        image_points,
-        camera_matrix,
-        distortion_coefficients,
-        rotation_matrices,
-        translation_vectors,
+def test_reprojection_errors_match_opencv(calibration_data, intrinsic_result):
+    """Compare measured calibration residuals with the independent solver RMSE."""
+    world, observed, _, _ = calibration_data
+    intrinsics, distortion, rotations, translations, opencv_rmse = intrinsic_result
+    overall, per_view = compute_reprojection_errors(
+        world, observed, intrinsics, distortion, rotations, translations
     )
 
-    assert per_view_rmse_px.shape == (len(image_points),)
-
-    assert np.all(np.isfinite(per_view_rmse_px))
-    assert np.all(per_view_rmse_px >= 0)
-
-    # Allow small differences caused by the numerical
-    # precision of the projection implementations.
-    assert global_rmse_px == pytest.approx(
-        opencv_rmse_px,
-        rel=1e-4,
-        abs=1e-3,
-    )
-
-    point_counts = np.array([len(points) for points in image_points])
-
-    expected_global = np.sqrt(
-        np.average(
-            per_view_rmse_px**2,
-            weights=point_counts,
-        )
-    )
-
-    assert global_rmse_px == pytest.approx(
-        expected_global,
-        rel=1e-10,
-        abs=1e-10,
-    )
+    assert per_view.shape == (len(world),)
+    assert np.isfinite(per_view).all() and (per_view >= 0).all()
+    # Allow for float64 rotation conversion and projection at the pixel scale.
+    assert overall == pytest.approx(opencv_rmse, rel=0, abs=1e-9)

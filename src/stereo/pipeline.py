@@ -33,8 +33,8 @@ from .matching.disparity_range import disparity_range
 from .matching.graphcut import graphcut_labels
 from .matching.sgm import sgm_labels
 from .matching.ssd import disparity_pixels, stereo_ssd
-from .visualization.export import save_json, write_ply
-from .visualization.plot import plot_reprojection, save_map
+from .visualization.export import save_json, save_reconstruction
+from .visualization.plot import plot_reprojection
 
 
 @dataclass(frozen=True)
@@ -289,17 +289,13 @@ def _compute(output, settings, reference_paths):
             )
         for name in settings.methods:
             folder = output / name
-            folder.mkdir()
             left, right = [
                 np.load(scratch / f"{side}_{name}.npy", mmap_mode="r")
                 for side in ("left", "right")
             ]
             disparity = consistent_disparity(left, right, settings.lr_tolerance_px)
             depth = disparity_to_depth(disparity, K[0, 0], baseline)
-            for quantity, values in (("disparity", disparity), ("depth", depth)):
-                np.save(folder / f"{quantity}.npy", values)
-                save_map(folder / f"{quantity}.png", values, ranges[quantity], quantity)
-            write_ply(folder / "pointcloud.ply", depth, images[0], K)
+            save_reconstruction(folder, disparity, depth, images[0], K, ranges)
             valid_count = int(np.count_nonzero(np.isfinite(disparity)))
             rows.append(
                 dict(

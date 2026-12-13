@@ -1,62 +1,101 @@
-"""Generate and detect checkerboad calibration points."""
+"""Pair known planar grid points with observed checkerboard corners.
+
+See 『ディジタル画像処理 改訂第二版』, §15-2, Fig. 15.7. The dark-cell
+convention below fixes the board origin for this unmarked target.
+"""
 
 import cv2
 import numpy as np
 
+from ..config import BOARD_MIN_CONTRAST
 from ..image_processing import bilinear, rgb_to_gray
 
 
 class BoardOrientationError(ValueError):
-    """Indicate a failed checkerboard orientation estimate."""
+    """The detected grid cannot be assigned reliable physical point IDs."""
 
 
 def board_object_points(
-    board_inner: tuple[int, int],
-    square_size_mm: float,
+    board_inner: tuple[int, int], square_size_mm: float
 ) -> np.ndarray:
-    """Generate planar checkerboard object points.
+    """Place the first inner corner at the world origin on Z_w = 0.
 
     Parameters
     ----------
     board_inner : tuple[int, int]
-        Number of inner corners as (columns, rows).
+        Inner corner counts (columns, rows).
     square_size_mm : float
-        Physical side length of a checkerboard square in mm.
+        Distance between adjacent corners in millimetres.
 
     Returns
     -------
     np.ndarray
-        Object Points with shape (N, 3) and dtype float32.
-        All points lie on the plane Z = 0.
+        Float32 points (columns * rows, 3) in mm. Row r, column c maps
+        to index r * columns + c and world point (c * s, r * s, 0).
 
-    Raise
+    Raises
     ------
     ValueError
-        If the checkerboard parameters are invalid.
-
-    Notes
-    -----
-    Points are stored in row-major order to correspond to
-    the ordered image points returned by OpenCV.
+        If either count is below two or the spacing is nonpositive or nonfinite.
     """
     columns, rows = board_inner
+    if min(columns, rows) < 2:
+        raise ValueError("A planar grid needs at least two rows and columns.")
+    if not np.isfinite(square_size_mm) or square_size_mm <= 0:
+        raise ValueError("Grid spacing must be finite and positive.")
 
-    if columns < 2 or rows < 2 or not np.isfinite(square_size_mm) or square_size_mm <= 0:
-        raise ValueError("Invalid checkerboard parameters.")
+    grid = np.zeros((rows, columns, 3), dtype=np.float32)
+    grid[..., 0] = np.arange(columns) * square_size_mm
+    grid[..., 1] = np.arange(rows)[:, None] * square_size_mm
+    return grid.reshape(-1, 3)
 
-    num_corners = columns * rows
 
-    # OpenCV calibration expects single-precision point arrays.
-    # The third coordinate remains zero.
-    object_points = np.zeros((num_corners, 3), dtype=np.float32)
+def _check_orientation_settings(
+    board_inner: tuple[int, int], min_contrast: float
+) -> None:
+    """Reject ambiguous targets before running the detector or sampling pixels."""
+    columns, rows = board_inner
+    if min(columns, rows) < 3:
+        raise ValueError("Detection requires at least three rows and columns.")
+    # A half-turn maps cell (r, c) to (rows - 2 - r, columns - 2 - c).
+    # Its color parity flips exactly when rows + columns is odd.
+    if (rows + columns) % 2 == 0:
+        raise ValueError("Checkerboard orientation is ambiguous for equal parity.")
+    if not 0 < min_contrast < 255:
+        raise ValueError("The contrast threshold must lie strictly between 0 and 255.")
 
-    row_indices, columns_indices = np.indices((rows, columns))
 
-    object_points[:, 0] = columns_indices.ravel() * square_size_mm
+def _order_grid(gray: np.ndarray, grid: np.ndarray, min_contrast: float) -> np.ndarray:
+    """Choose between the two row-major traversals using the observed cell colors."""
+    height, width = gray.shape
+    u, v = grid[..., 0], grid[..., 1]
+    inside = (0 <= u) & (u <= width - 1) & (0 <= v) & (v <= height - 1)
+    if not inside.all():
+        raise BoardOrientationError("Non-finite or out-of-image corner coordinates.")
 
-    object_points[:, 1] = row_indices.ravel() * square_size_mm
+    # The vertex mean lies inside a convex cell. Under perspective it need
+    # not coincide with the projection of the physical square's center.
+    points = grid.astype(np.float64, copy=False)
+    samples = (
+        (points[:-1, :-1] + points[1:, 1:]) + (points[:-1, 1:] + points[1:, :-1])
+    ) / 4
+    # Every sample is a convex combination of in-bounds coordinates.
+    intensities, _ = bilinear(gray, samples[..., 0], samples[..., 1])
 
-    return object_points
+    row, column = np.indices(intensities.shape)
+    even = (row + column) % 2 == 0
+    even_mean = intensities[even].mean(dtype=np.float64)
+    odd_mean = intensities[~even].mean(dtype=np.float64)
+    contrast = odd_mean - even_mean
+    if not np.isfinite(contrast) or abs(contrast) < min_contrast:
+        raise BoardOrientationError(
+            f"Unreliable cell contrast: {abs(contrast):.3f}, required {min_contrast}."
+        )
+
+    # The internal cell at (0, 0) must be dark in both camera views.
+    if contrast < 0:
+        grid = grid[::-1, ::-1]
+    return np.ascontiguousarray(grid.reshape(-1, 2), dtype=np.float32)
 
 
 def orient_board_corners(
@@ -64,108 +103,44 @@ def orient_board_corners(
     corners: np.ndarray,
     board_inner: tuple[int, int],
     *,
-    min_contrast: float = 12.0,
+    min_contrast: float = BOARD_MIN_CONTRAST,
 ) -> np.ndarray:
-    """Normalize corner ordering using checkerboard intensities.
+    """Assign a common physical origin to externally supplied detections.
 
     Parameters
     ----------
     gray_image : np.ndarray
-        Grayscale image with shape (H, W) and intensity
-        values in the range [0, 255].
+        Luma image (H, W) in the range [0, 255].
     corners : np.ndarray
-        Ordered image points with shape (N, 2).
+        Image positions (N, 2) in (u, v) pixels, already in grid order
+        up to a possible 180-degree reversal.
     board_inner : tuple[int, int]
-        Number of inner corners as (columns, rows).
+        Inner corner counts (columns, rows) with opposite parity.
     min_contrast : float
-        Minimum required intensity difference between
-        even and odd checkerboard cells.
+        Minimum absolute difference of the two mean cell intensities.
 
     Returns
     -------
     np.ndarray
-        Orientation-normalized image points with shape
-        (N, 2) and dtype float32.
+        Contiguous float32 points (N, 2) ordered like board_object_points.
 
     Raises
     ------
     ValueError
-        If the input or checkerboard configuration is invalid.
+        If the input shapes or orientation settings are invalid.
     BoardOrientationError
-        If the sampling coordinates are invalid or the
-        checkerboard contrast is insufficient.
-
-    Notes
-    -----
-    Assumes the detected corner order is correct up to
-    a 180-degree reversal.
-
-    One checkerboard dimension must be even and the other
-    odd so that reversing the corner order exchanges the
-    even and odd cell colors.
+        If a corner is invalid or the cell contrast cannot establish the order.
     """
+    _check_orientation_settings(board_inner, min_contrast)
     columns, rows = board_inner
+    if gray_image.ndim != 2 or gray_image.size == 0:
+        raise ValueError("Expected a non-empty grayscale image.")
+    corners = np.asarray(corners)
+    if corners.shape != (rows * columns, 2):
+        raise ValueError(f"Expected {rows * columns} image points in (u, v) order.")
 
-    if columns < 3 or rows < 3:
-        raise ValueError("Invalid checkerboard dimensions.")
-
-    if columns % 2 == rows % 2:
-        raise ValueError("Checkerboard orientation is ambiguous.")
-
-    if not np.isfinite(min_contrast) or not 0 < min_contrast < 255:
-        raise ValueError("Invalid contrast threshold.")
-
-    if gray_image.ndim != 2:
-        raise ValueError("Expected a grayscale image.")
-
-    corners = np.asarray(corners, dtype=np.float32)
-
-    if corners.shape != (columns * rows, 2):
-        raise ValueError("Unexpected corner array shape.")
-
-    if not np.all(np.isfinite(corners)):
-        raise BoardOrientationError("Non-finite corner coordinates.")
-
-    corner_grid = corners.reshape(rows, columns, 2)
-
-    # Adjacent corners define each internal checkerboard cell.
-    p00 = corner_grid[:-1, :-1]
-    p10 = corner_grid[:-1, 1:]
-    p01 = corner_grid[1:, :-1]
-    p11 = corner_grid[1:, 1:]
-
-    # The corner mean provides an interior sampling position
-    # without requiring an additional homography.
-    cell_centers = (p00 + p10 + p01 + p11) / 4.0
-
-    u = cell_centers[..., 0]
-    v = cell_centers[..., 1]
-
-    cell_intensities, valid_mask = bilinear(gray_image, u, v)
-
-    if not np.all(valid_mask):
-        raise BoardOrientationError("Invalid checkerboard sampling coordinates.")
-
-    row_indices, columns_indices = np.indices((rows - 1, columns - 1))
-
-    even_mask = (row_indices + columns_indices) % 2 == 0
-    odd_mask = ~even_mask
-
-    mean_even = float(np.mean(cell_intensities[even_mask]))
-    mean_odd = float(np.mean(cell_intensities[odd_mask]))
-
-    contrast = abs(mean_even - mean_odd)
-
-    # Reject unreliable orientation estimates instead of
-    # assigning potentially inconsistent physical point Ids.
-    if not np.isfinite(contrast) or contrast < min_contrast:
-        raise BoardOrientationError(f"Insufficient contrast: {contrast:.3f}")
-
-    # Adopt the convention that even-indexed cells are dark.
-    if mean_even > mean_odd:
-        corners = corners[::-1]
-
-    return np.ascontiguousarray(corners, dtype=np.float32)
+    grid = corners.reshape(rows, columns, 2)
+    return _order_grid(gray_image, grid, min_contrast)
 
 
 def detect_board(
@@ -175,78 +150,59 @@ def detect_board(
     min_contrast: float,
     refine_subpixel: bool = True,
 ) -> np.ndarray | None:
-    """Detect ordered checkerboard image points.
+    """Find and order all inner corners at the original image resolution.
 
     Parameters
     ----------
     image : np.ndarray
-        RGB image with shape (H, W, 3) and dtype uint8.
+        Uint8 RGB image (H, W, 3).
     board_inner : tuple[int, int]
-        Number of inner corners as (columns, rows).
+        Inner corner counts (columns, rows), each at least three, one odd
+        and one even.
     min_contrast : float
-        Minimum contrast required for orientation estimation.
-    refine_subpixel : bool, optional
-        Whether to apply additional cornerSubPix refinement.
+        Required separation of mean cell intensities on the 0 to 255 scale.
+    refine_subpixel : bool
+        Apply cornerSubPix after the SB detector's own subpixel estimate.
 
     Returns
     -------
     np.ndarray or None
-        Ordered image points with shape (N, 2) and dtype float32, or None if detection fails.
+        Contiguous float32 (N, 2) pixel coordinates in board_object_points
+        order, or None if the detector found no complete board.
 
     Raises
     ------
     ValueError
-        If the image or checkerboard configuration is invalid.
+        If the input image or orientation settings are invalid.
     BoardOrientationError
-        If the detected corner order cannot be normalized.
-
-    Notes
-    -----
-    The original image resolution is preserved throughout the detection process.
+        If detected points cannot be ordered reliably.
+    RuntimeError
+        If the detector reports success without the requested number of points.
     """
-    columns, rows = board_inner
-
-    if columns < 3 or rows < 3:
-        raise ValueError("Invalid checkerboard dimensions.")
-
-    if columns % 2 == rows % 2:
-        raise ValueError("Checkerboard orientation is ambiguous.")
-
-    if not np.isfinite(min_contrast) or not 0 < min_contrast < 255:
-        raise ValueError("Invalid contrast threshold.")
-
+    _check_orientation_settings(board_inner, min_contrast)
     if image.dtype != np.uint8 or image.size == 0:
         raise ValueError("Expected a non-empty uint8 image.")
 
-    gray_image = rgb_to_gray(image)
-
-    gray_uint8 = np.ascontiguousarray(np.clip(np.rint(gray_image), 0, 255).astype(np.uint8))
-
-    # Improve detection robustness without explicitly resizing the input image.
+    gray = rgb_to_gray(image)
+    # Only OpenCV needs 8-bit samples. Keep fractional luma for cell contrast.
+    gray_u8 = np.rint(gray).astype(np.uint8)
     flags = cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_EXHAUSTIVE
-
-    found, corners = cv2.findChessboardCornersSB(gray_uint8, board_inner, flags=flags)
-
-    if not found or corners is None:
+    found, corners = cv2.findChessboardCornersSB(gray_u8, board_inner, flags=flags)
+    if not found:
         return None
 
-    if corners.size != columns * rows * 2:
-        return None
-
-    # The SB detector already returns subpixel coordinates.
-    # Keep additional reflement optional for comparison.
-    if refine_subpixel:
-        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 50, 1e-3)
-
-        corners = cv2.cornerSubPix(
-            gray_uint8, corners, winSize=(5, 5), zeroZone=(-1, -1), criteria=criteria
+    columns, rows = board_inner
+    if corners is None or corners.size != 2 * rows * columns:
+        raise RuntimeError(
+            f"Expected {rows * columns} corners after successful detection."
         )
 
-    corners = corners.reshape(-1, 2)
+    if refine_subpixel:
+        # An 11 x 11 search window, at most 50 iterations, tolerance 0.001 px.
+        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 50, 1e-3)
+        corners = cv2.cornerSubPix(
+            gray_u8, corners, winSize=(5, 5), zeroZone=(-1, -1), criteria=criteria
+        )
 
-    return orient_board_corners(
-        gray_image,
-        corners,
-        board_inner,
-        min_contrast=min_contrast,
-    )
+    grid = corners.reshape(rows, columns, 2)
+    return _order_grid(gray, grid, min_contrast)

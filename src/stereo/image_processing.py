@@ -1,126 +1,165 @@
-"""Provite fundamental image-processing operations."""
+"""Image operations for stereo matching.
+
+Equation numbers refer to 『ディジタル画像処理 改訂第二版』.
+"""
 
 import numpy as np
 
 
-def rgb_to_gray(
-    image: np.ndarray,
-) -> np.ndarray:
-    """Convert an RGB image to a grayscale image.
+def rgb_to_gray(image: np.ndarray) -> np.ndarray:
+    """Compute the luma signal Y in Eq. (3.32) from encoded RGB.
 
     Parameters
     ----------
     image : np.ndarray
-        RGB image with shape (H, W, 3) and intensity
-        values in the range [0, 255].
+        Encoded RGB values in [0, 255], shape (H, W, 3).
 
     Returns
     -------
     np.ndarray
-        Grayscale image with shape (H, W) and dtype float32.
+        Unrounded float32 luma in the input scale, shape (H, W).
 
     Raises
     ------
     ValueError
-        If the input is not a three-channel RGB image.
-
-    Notes
-    -----
-    The conversion follows the luma components of Eq. (3.32)
-    in Digital Image Processing, 2nd revised edition.
+        If the input does not have three RGB channels.
     """
-
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("Expected an RGB image.")
 
-    # Preserve fractional intensities and avoid unsigned
-    # integer arithmetic in subsequent image processing.
-    image = image.astype(np.float32, copy=False)
-
-    red = image[:, :, 0]
-    green = image[:, :, 1]
-    blue = image[:, :, 2]
-
-    gray_image = 0.299 * red + 0.587 * green + 0.114 * blue
-
-    return gray_image
+    # Accumulate Y = 0.299 R' + 0.587 G' + 0.114 B' without a float RGB copy.
+    red, green, blue = np.moveaxis(image, -1, 0)
+    luma = np.multiply(red, 0.299, dtype=np.float32)
+    luma += np.multiply(green, 0.587, dtype=np.float32)
+    luma += np.multiply(blue, 0.114, dtype=np.float32)
+    return luma
 
 
 def bilinear(
-    image: np.ndarray,
-    u: np.ndarray,
-    v: np.ndarray,
+    image: np.ndarray, u: np.ndarray | float, v: np.ndarray | float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sample an image using bilinear interpolation.
+    """Sample at horizontal u and vertical v using Eq. (8.29).
 
     Parameters
     ----------
     image : np.ndarray
-        Grayscale or color image with shape (H, W) or (H, W, C).
-    u : np.ndarray or float
-        Horizontal sampling coordinates in pixels.
-    v : np.ndarray or float
-        Vertical sampling coordinates in pixels.
+        Grayscale (H, W) or color (H, W, C) pixels, indexed as image[v, u].
+    u, v : np.ndarray or float
+        Pixel coordinates broadcastable to a common shape S.
 
     Returns
     -------
-    interpolated : np.ndarray
-        Interpolated pixel values with dtype float32.
-        Invalid sampling positions are filled with zero.
-    valied_mask : np.ndarray
-        Boolean mask indication finite sampling coordinates convertion: u for columns and v for rows.
+    samples : np.ndarray
+        Float32 values of shape S or S + (C,). Invalid positions contain zero.
+    valid : np.ndarray
+        Boolean mask of shape S. The last row and column are included.
+
+    Raises
+    ------
+    ValueError
+        If the image is empty or has neither two nor three dimensions.
     """
     if image.ndim not in (2, 3) or image.size == 0:
         raise ValueError("Expected a non-empty grayscale or color image.")
 
     height, width = image.shape[:2]
-
-    u, v = np.broadcast_arrays(np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64))
-
-    valid_mask = (
-        np.isfinite(u) & np.isfinite(v) & (u >= 0) & (u <= width - 1) & (v >= 0) & (v <= height - 1)
+    u, v = np.broadcast_arrays(
+        np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64)
     )
+    # The closed intervals also exclude NaN and infinity. Mask before indexing.
+    valid = (0 <= u) & (u <= width - 1) & (0 <= v) & (v <= height - 1)
+    u = np.where(valid, u, 0.0)
+    v = np.where(valid, v, 0.0)
 
-    # Replace invalid coordinates before integer conversion
-    # to prevent out-of-bounds array indexing.
-    u = np.where(valid_mask, u, 0)
-    v = np.where(valid_mask, v, 0)
-
-    u0 = np.floor(u).astype(np.int64)
-    v0 = np.floor(v).astype(np.int64)
-
-    # Repeat boundary pixels when a sample lies exactly
-    # on the last row or column.
+    # The remaining coordinates are nonnegative, so truncation gives floor.
+    u0 = u.astype(np.intp)
+    v0 = v.astype(np.intp)
     u1 = np.minimum(u0 + 1, width - 1)
     v1 = np.minimum(v0 + 1, height - 1)
 
-    alpha = (u - u0).astype(np.float32)
-    beta = (v - v0).astype(np.float32)
-
-    # Apply the same geometric weights to every channel.
+    # Subtract in pixel-coordinate precision before converting the fractions.
+    a = (u - u0).astype(np.float32)
+    b = (v - v0).astype(np.float32)
+    sample_mask = valid
     if image.ndim == 3:
-        alpha = alpha[..., None]
-        beta = beta[..., None]
+        a = a[..., None]
+        b = b[..., None]
+        sample_mask = valid[..., None]
 
-    pixel_00 = image[v0, u0].astype(np.float32)
-    pixel_10 = image[v0, u1].astype(np.float32)
-    pixel_01 = image[v1, u0].astype(np.float32)
-    pixel_11 = image[v1, u1].astype(np.float32)
+    # Limit float conversion to the four neighbors at each requested position.
+    top_left = image[v0, u0].astype(np.float32, copy=False)
+    top_right = image[v0, u1].astype(np.float32, copy=False)
+    bottom_left = image[v1, u0].astype(np.float32, copy=False)
+    bottom_right = image[v1, u1].astype(np.float32, copy=False)
 
-    # Four-neighbor weighted sum defined by Eq. (8.29).
-    interpolated = (
-        (1 - alpha) * (1 - beta) * pixel_00
-        + alpha * (1 - beta) * pixel_10
-        + (1 - alpha) * beta * pixel_01
-        + alpha * beta * pixel_11
+    # Keep the summation order stable before the caller rounds to uint8.
+    samples = (
+        (1 - a) * (1 - b) * top_left
+        + a * (1 - b) * top_right
+        + (1 - a) * b * bottom_left
+        + a * b * bottom_right
     )
+    return np.where(sample_mask, samples, 0.0), valid
 
-    # Preserve the validity mask so that actual black pixels
-    # can be distinguished from invalid sampling positions.
-    if image.ndim == 3:
-        interpolated = np.where(valid_mask[..., None], interpolated, 0.0)
 
-    else:
-        interpolated = np.where(valid_mask, interpolated, 0.0)
+def integral_image(values: np.ndarray) -> np.ndarray:
+    """Build a summed-area table for squared differences or support counts.
 
-    return interpolated, valid_mask
+    Parameters
+    ----------
+    values : np.ndarray
+        Integer array of shape (H, W). All cumulative sums must fit in int64.
+
+    Returns
+    -------
+    np.ndarray
+        Int64 table of shape (H + 1, W + 1). The entry at [v, u] sums
+        values[:v, :u], so the first row and column are zero.
+
+    Raises
+    ------
+    ValueError
+        If values is not a two-dimensional integer array.
+    """
+    if values.ndim != 2 or not np.issubdtype(values.dtype, np.integer):
+        raise ValueError("Expected a 2-D integer array.")
+
+    height, width = values.shape
+    table = np.zeros((height + 1, width + 1), dtype=np.int64)
+    interior = table[1:, 1:]
+    # Each squared difference can reach 255². Widen before the first sum.
+    np.cumsum(values, axis=1, dtype=np.int64, out=interior)
+    np.cumsum(interior, axis=0, out=interior)
+    return table
+
+
+def window_sums(table: np.ndarray, size: int) -> np.ndarray:
+    """Sum complete square windows by inclusion and exclusion.
+
+    Parameters
+    ----------
+    table : np.ndarray
+        Padded int64 table returned by integral_image for an (H, W) array.
+    size : int
+        Window side length in pixels.
+
+    Returns
+    -------
+    np.ndarray
+        Int64 sums indexed by the top-left pixel of each window. For a
+        fitting window the shape is (H - size + 1, W - size + 1).
+        An axis with no complete window has length zero.
+
+    Raises
+    ------
+    ValueError
+        If size is not positive.
+    """
+    if size < 1:
+        raise ValueError("Window size must be positive.")
+
+    top_left = table[:-size, :-size]
+    top_right = table[:-size, size:]
+    bottom_left = table[size:, :-size]
+    bottom_right = table[size:, size:]
+    return (bottom_right - top_right) - (bottom_left - top_left)

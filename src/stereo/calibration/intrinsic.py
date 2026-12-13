@@ -1,4 +1,4 @@
-"""Estimate camera intrinsic parameters from planar targets"""
+"""Estimate camera intrinsic parameters from planar targets."""
 
 import cv2
 import numpy as np
@@ -17,7 +17,7 @@ def calibrate_intrinsics(
     np.ndarray,
     float,
 ]:
-    """Estimate camera intrinsic and caliration poses.
+    """Estimate camera intrinsics and calibration poses.
 
     Parameters
     ----------
@@ -28,15 +28,17 @@ def calibrate_intrinsics(
     image_size : tuple[int, int]
         Image dimensions as (width, height).
     min_views : int
-        Minimum required number of caliration views.
+        Minimum required number of calibration views.
 
     Returns
     -------
     K : np.ndarray
         Camera intrinsic matrix with shape (3, 3).
     distortion_coefficients : np.ndarray
-        Five distortion coeffiecients in the order (k1, k2, p1, p2, k3).
+        Five distortion coefficients in the order (k1, k2, p1, p2, k3).
     rotation_matrices : np.ndarray
+        World-to-camera rotation matrices with shape (M, 3, 3).
+    translation_vectors : np.ndarray
         World-to-camera translation vectors in millimeters, with shape (M, 3).
     rms_error_px : float
         Overall reprojection RMSE in pixels.
@@ -109,60 +111,60 @@ def calibrate_intrinsics(
         calibration_object_points.append(np.ascontiguousarray(points_3d))
         calibration_image_points.append(np.ascontiguousarray(points_2d.reshape(-1, 1, 2)))
 
-        # Use the standard five-coefficient distortion model.
-        # Do not supply an assumed focal length from EXIF.
-        (
-            rms_error_px,
-            K,
-            distortion_coefficients,
-            rotation_vectors,
-            translation_vectors,
-        ) = cv2.calibrateCamera(
-            calibration_object_points,
-            calibration_image_points,
-            image_size,
-            cameraMatrix=None,
-            distCoeffs=None,
-            flags=0,
-        )
+    # Use the standard five-coefficient distortion model.
+    # Do not supply an assumed focal length from EXIF.
+    (
+        rms_error_px,
+        K,
+        distortion_coefficients,
+        rotation_vectors,
+        translation_vectors,
+    ) = cv2.calibrateCamera(
+        calibration_object_points,
+        calibration_image_points,
+        image_size,
+        cameraMatrix=None,
+        distCoeffs=None,
+        flags=0,
+    )
 
-        K = np.asarray(K, dtype=np.float64)
+    K = np.asarray(K, dtype=np.float64)
 
-        distortion_coefficients = np.asarray(distortion_coefficients, dtype=np.float64).reshape(-1)
+    distortion_coefficients = np.asarray(distortion_coefficients, dtype=np.float64).reshape(-1)
 
-        # Convert Rodrigues vectors into rotation matrices
-        # for subsequent Numpy-based geometric operations.
-        rotation_matrices = np.stack(
-            [cv2.Rodrigues(rotation_vector)[0] for rotation_vector in rotation_vectors]
-        )
+    # Convert Rodrigues vectors into rotation matrices
+    # for subsequent NumPy-based geometric operations.
+    rotation_matrices = np.stack(
+        [cv2.Rodrigues(rotation_vector)[0] for rotation_vector in rotation_vectors]
+    )
 
-        translation_vectors = np.asarray(
-            translation_vectors,
-            dtype=np.float64,
-        ).reshape(-1, 3)
+    translation_vectors = np.asarray(
+        translation_vectors,
+        dtype=np.float64,
+    ).reshape(-1, 3)
 
-        estimated_arrays = (
-            K,
-            distortion_coefficients,
-            rotation_matrices,
-            translation_vectors,
-        )
+    estimated_arrays = (
+        K,
+        distortion_coefficients,
+        rotation_matrices,
+        translation_vectors,
+    )
 
-        if not np.isfinite(rms_error_px) or not all(
-            np.all(np.isfinite(array)) for array in estimated_arrays
-        ):
-            raise RuntimeError("Non-finite calibration parameters.")
+    if not np.isfinite(rms_error_px) or not all(
+        np.all(np.isfinite(array)) for array in estimated_arrays
+    ):
+        raise RuntimeError("Non-finite calibration parameters.")
 
-        if K[0, 0] <= 0 or K[1, 1] <= 0:
-            raise RuntimeError("Invalid estimated focal lengths.")
+    if K[0, 0] <= 0 or K[1, 1] <= 0:
+        raise RuntimeError("Invalid estimated focal lengths.")
 
-        if distortion_coefficients.shape != (5,):
-            raise RuntimeError("Unexpected distortion model.")
+    if distortion_coefficients.shape != (5,):
+        raise RuntimeError("Unexpected distortion model.")
 
-        return (
-            K,
-            distortion_coefficients,
-            rotation_matrices,
-            translation_vectors,
-            float(rms_error_px),
-        )
+    return (
+        K,
+        distortion_coefficients,
+        rotation_matrices,
+        translation_vectors,
+        float(rms_error_px),
+    )

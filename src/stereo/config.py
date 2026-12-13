@@ -22,8 +22,8 @@ SQUARE_SIZE_MM = 25.0
 BOARD_MIN_CONTRAST = 12.0
 BOARD_REFINE_SUBPIXEL = True
 
-# Capture cnsistency thresholds
-FOCAL_LENGHTH_TOLERANCE_MM = 0.5
+# Capture consistency thresholds
+FOCAL_LENGTH_TOLERANCE_MM = 0.5
 DIGITAL_ZOOM_TOLERANCE = 0.01
 
 # Minimum number of valid calibration views

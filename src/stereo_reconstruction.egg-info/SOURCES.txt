@@ -41,4 +41,5 @@ tests/test_image_io.py
 tests/test_image_processing.py
 tests/test_intrinsic.py
 tests/test_reprojection.py
+tests/test_scene.py
 tests/test_stereo_geometry.py

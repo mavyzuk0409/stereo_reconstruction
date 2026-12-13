@@ -29,6 +29,41 @@ def _window_ssd(
     return ssd
 
 
+def validate_search(
+    reference: np.ndarray,
+    target: np.ndarray,
+    reference_valid: np.ndarray,
+    target_valid: np.ndarray,
+    limits: tuple[int, int],
+    window: int,
+) -> None:
+    """Check the common grid and search conditions of both SSD implementations.
+
+    Raises
+    ------
+    ValueError
+        If the masks and uint8 images are not aligned, the integer search
+        interval is outside the image, or the window is unsupported.
+    """
+    if reference.ndim != 2 or any(
+        a.shape != reference.shape for a in (target, reference_valid, target_valid)
+    ):
+        raise ValueError(
+            "Expected two luminance images and masks on the same (H, W) grid."
+        )
+    if reference.dtype != np.uint8 or target.dtype != np.uint8:
+        raise ValueError("The integer SSD cost requires uint8 luminance.")
+
+    height, width = reference.shape
+    low, high = limits
+    if not 1 <= low <= high < width:
+        raise ValueError("Invalid disparity range.")
+    if not 1 <= window <= min(63, height, width) or window % 2 != 1:
+        raise ValueError(
+            "Expected an odd SSD window up to 63 pixels fitting the image."
+        )
+
+
 def build_cost_volume(
     reference: np.ndarray,
     target: np.ndarray,
@@ -68,23 +103,11 @@ def build_cost_volume(
     ValueError
         If the input grids, luminance types or search parameters are invalid.
     """
-    if reference.ndim != 2 or any(
-        a.shape != reference.shape for a in (target, reference_valid, target_valid)
-    ):
-        raise ValueError(
-            "Expected two luminance images and masks on the same (H, W) grid."
-        )
-    if reference.dtype != np.uint8 or target.dtype != np.uint8:
-        raise ValueError("The integer SSD cost requires uint8 luminance.")
-
+    validate_search(reference, target, reference_valid, target_valid, limits, window)
+    if direction not in (-1, 1):
+        raise ValueError("Invalid search direction.")
     height, width = reference.shape
     low, high = limits
-    if direction not in (-1, 1) or not 1 <= low <= high < width:
-        raise ValueError("Invalid disparity range or search direction.")
-    if not 1 <= window <= min(63, height, width) or window % 2 != 1:
-        raise ValueError(
-            "Expected an odd SSD window up to 63 pixels fitting the image."
-        )
 
     costs = np.memmap(
         path, mode="w+", dtype=np.int32, shape=(height, width, high - low + 1)

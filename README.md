@@ -4,7 +4,7 @@
 
 ## 再現手順
 
-Python 3.12 と uv を使う。プロジェクトのルートで実行すると、SSD・SGM・グラフカットの結果が同じ実験ディレクトリに保存される。既定の出力先は `output/<実行日時>/` である。
+Python 3.12 と uv を使う。プロジェクトのルートで引数なしで実行すると，SSDによるシーンの復元結果が `output/<実行日時>/` に保存される．
 
 ```sh
 uv sync --locked
@@ -15,12 +15,18 @@ uv run --locked ruff check src tests main.py
 
 校正用画像は `data/calibration/`、左右画像は `data/stereo/view1.JPG` と `view2.JPG` に置く。`src/stereo/config.py` で内側交点数（横9 × 縦6）、格子間隔（25 mm）、最少校正枚数（5枚）を指定する。EXIF方向を補正し、元の画素数で処理する。既知の撮影条件の不一致はエラー、EXIFの欠損は `calibration/intrinsic.json` の `capture_warnings` に記録する。
 
-既定の探索範囲は、平行化した左右のボード交点で観測した視差の最小値を切り下げ、最大値を切り上げ、両端に2 pxを加えた範囲である。**この設定で復元対象にするのはボード付近の奥行きである。** 撮影範囲全体を評価する場合は、実験で対象とする最近距離・最遠距離を指定する。距離範囲外の物体にも範囲内の視差が割り当てられる場合がある。
+既定の探索範囲は光軸方向の深度750〜10000 mmである．この撮影ペアで手前の物体と遠景を比較するための実験条件であり，校正値から式(15.39)で整数視差の範囲を求める．撮影対象に応じて `--depth-mm NEAR FAR` で変更する．範囲外の物体にも範囲内の視差が割り当てられ得る．左右整合性だけでは誤対応をすべて除去できない．
+
+`--board-only` で従来のボード付近の探索を再現できる．平行化したボード交点の最小視差を切り下げ，最大視差を切り上げ，両端に2 pxを加える．`--depth-mm` との併用はできない．3手法を比較する場合は `--methods` に列挙する．
 
 ```sh
-uv run --locked python main.py --methods ssd sgm graphcut --depth-mm 950 1100 --output output/range-950-1100
-uv run --locked python main.py --view output/range-950-1100/sgm/pointcloud.ply
+uv run --locked python main.py --output output/scene
+uv run --locked python main.py --view output/scene/ssd/pointcloud.ply
+uv run --locked python main.py --methods ssd sgm graphcut --board-only --output output/board
+uv run --locked python main.py --methods ssd --depth-mm 900 4500 --output output/room
 ```
+
+`--view` はOpen3DでPLYの全頂点とRGBを読み込み，左カメラから前方を見る向きで表示する．対話表示にはデスクトップ環境を使う．このMacではOpen3D 0.20.0が外部のlibusbを要求したため，動作を確認した0.19.0を使用する．画面上の回転や拡大は保存座標に影響しない．
 
 `--window` はSSD・SGMの奇数窓幅（既定5）、`--lr-tolerance-px` は左右整合性の許容差（既定1 px）、`--max-sweeps` はグラフカットの全ラベル巡回数の上限（既定2）である。計算条件とライブラリのバージョンを `experiment.json` に保存する。
 
@@ -74,7 +80,7 @@ C(p,d)=\sum_{(i,j)\in W_p}\left[I_L(i,j)-I_R(i-d,j)\right]^2,\qquad
 \hat d(p)=\arg\min_d C(p,d).
 $$
 
-`matching/cost.py` は各視差の二乗差を64ビットの積分画像で集計し、`matching/ssd.py` が最小値を選ぶ。両画像で窓全体が有効な候補だけを採用し、同値なら小さい視差を選ぶ。
+SSDの計算では `matching/ssd.py` が列方向と行方向に64ビットの移動和を求める．同じ左右の窓対から得た二乗差和で左右それぞれの最小値を更新する．窓全体が有効な候補だけを採用し，同値なら小さい視差を選ぶ．SGMの入力には `matching/cost.py` が積分画像で求めた同じ窓コストを使う．
 
 **SGM** は教科書p.348で紹介される手法の詳細をHirschmüllerの漸化式で補う。`matching/sgm.py` は上式の窓SSDをデータコストとし、上下左右の4方向で計算する。$q=p-r,\ M=\min_k L_r(q,k)$ とおくと、
 
@@ -116,6 +122,10 @@ $Z$ は平行化後の光軸方向の奥行きである。PLYには各有効画�
 | `comparison/` | 3手法の視差・深度の比較図、`metrics.csv`、観測交点で比較した `board_correspondences.csv` |
 | `experiment.json` | 実行条件、採用した視差範囲、対応する奥行き、バージョンと親プロセスの最大常駐メモリ |
 
-有効画素率の分母は左画像の全画素である。`metrics.csv` の `matching_seconds` は左右の探索時間の合計（初回のJITコンパイルを含みうる）、`cost_seconds` は各手法の入力コスト構築時間、`peak_worker_rss_bytes` は左右の独立したマッチングプロセスの最大常駐メモリの大きい方である。メモリマップとNumbaを使い、画像やグラフを縮小・分割して最適化することなく全画素を扱う。ディスクの一時領域は画素数・視差数に比例する。
+視差画像はmagmaで無効画素を薄灰色（`#dddddd`），深度画像はviridisで無効画素を白色として表示する．量ごとに全手法で同じ表示範囲を用いる．比較図だけを間引き，各手法のPNGとNPYは原解像度を保つ．
 
-稠密な真値がある場合は、平行化後の左画像と同じ座標系・サイズのNPYを `--reference-disparity`（px）または `--reference-depth`（mm）で指定する。無効な真値はNaNとする。両者が有限の画素でMAEとRMSEを計算し、視差には絶対誤差が1 pxを超える割合も記録する。真値を指定しない場合、これらの誤差欄は空欄になる。ボード交点の比較では、観測された左右交点の視差と、左交点を最寄り画素に丸めた位置の推定視差を使う。このボードは姿勢推定と既定の探索範囲設定にも使用している。
+有効画素率の分母は左画像の全画素である．`metrics.csv` の `matching_seconds` は左右の探索時間（初回JITコンパイルを含み得る），`cost_seconds` は事前のコスト構築時間，`peak_worker_rss_bytes` はマッチング用プロセスの最大常駐メモリを示す．SSDは左右を同時に処理し，コスト計算を探索時間に含めるため `cost_seconds` は0となる．
+
+画像サイズを $H \times W$，候補数を $D$ とすると，SSDは視差候補全体の保存を要しない．一時ファイルのうち，SGMのコストと部分和には $8HWD$ バイト，グラフカットのコストには $4HWD$ バイトが必要になる．この撮影ペアの既定範囲（988候補）ではそれぞれ約193 GB，97 GBとなる．これらは順番に実行し，作業領域を再利用する．
+
+稠密な真値がある場合は、平行化後の左画像と同じ座標系・サイズのNPYを `--reference-disparity`（px）または `--reference-depth`（mm）で指定する。無効な真値はNaNとする。両者が有限の画素でMAEとRMSEを計算し、視差には絶対誤差が1 pxを超える割合も記録する。真値を指定しない場合、これらの誤差欄は空欄になる。ボード交点の比較では、観測された左右交点の視差と、左交点を最寄り画素に丸めた位置の推定視差を使う。このボードは姿勢推定に使用し，`--board-only` では探索範囲の設定にも使用する．

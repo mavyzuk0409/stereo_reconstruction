@@ -18,8 +18,22 @@ def main() -> None:
         nargs="+",
         choices=("ssd", "sgm", "graphcut"),
         default=Settings.methods,
+        help="Default: SSD only. Explicitly select methods for a comparison.",
     )
-    parser.add_argument("--depth-mm", type=float, nargs=2, metavar=("NEAR", "FAR"))
+    search = parser.add_mutually_exclusive_group()
+    search.add_argument(
+        "--depth-mm",
+        type=float,
+        nargs=2,
+        metavar=("NEAR", "FAR"),
+        default=Settings.depth_mm,
+        help="Scene depths in mm (default: %(default)s).",
+    )
+    search.add_argument(
+        "--board-only",
+        action="store_true",
+        help="Search observed board disparities with a 2 px margin.",
+    )
     parser.add_argument("--window", type=int, default=Settings.window)
     parser.add_argument(
         "--lr-tolerance-px", type=float, default=Settings.lr_tolerance_px
@@ -31,18 +45,20 @@ def main() -> None:
     parser.add_argument(
         "--reference-depth", type=Path, help="Rectified left depth NPY (mm)"
     )
-    parser.add_argument("--view", type=Path, help="Display a previously exported PLY")
+    parser.add_argument(
+        "--view", type=Path, help="Inspect an RGB point cloud in Open3D"
+    )
     args = parser.parse_args()
     if args.view:
         show_cloud(args.view)
         return
     output = args.output or OUTPUT_DIR / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     settings = Settings(
-        tuple(args.methods),
-        args.window,
-        args.depth_mm,
-        args.lr_tolerance_px,
-        args.max_sweeps,
+        methods=tuple(args.methods),
+        window=args.window,
+        depth_mm=None if args.board_only else tuple(args.depth_mm),
+        lr_tolerance_px=args.lr_tolerance_px,
+        max_sweeps=args.max_sweeps,
     )
     references = {
         k: v

@@ -224,14 +224,70 @@ def test_rays_on_or_behind_the_camera_plane(real_rgb):
             rectify_points(np.array([[u, 2]]), K, np.zeros(5), rotation, K)
 
 
-def test_metric_units_and_invalid_depth():
+def test_depth_uses_inverse_disparity_and_masks_invalid_samples():
+    disparity = np.array([5, 10, 20, 0, -1, np.nan, np.inf, -np.inf], np.float32)
+    # Rounding f_x b = 1000.1 to float32 before division loses one ULP.
+    with np.errstate(all="raise"):
+        depth = disparity_to_depth(disparity, 100.01, 10.0)
+    expected = np.array([200.02, 100.01, 50.005] + [np.nan] * 5, np.float32)
+    np.testing.assert_array_equal(depth, expected, strict=True)
+
+
+@pytest.mark.parametrize("invalid", [0, -1, np.inf, np.nan])
+def test_invalid_stereo_scale_is_not_a_missing_correspondence(invalid):
+    disparity = np.array([1])
+    for focal, baseline in ((invalid, 1), (1, invalid)):
+        with pytest.raises(ValueError, match="positive"):
+            disparity_to_depth(disparity, focal, baseline)
+
+
+def test_backprojection_recovers_metric_points_and_both_image_locations():
+    """Different focal lengths and off-axis rays expose axis and sign errors."""
+    K = np.array([[100, 0, 30], [0, 120, 20], [0, 0, 1]])
+    u = np.array([50, 25, 30])
+    v = np.array([32, 8, 20])
+    baseline = 10.0
+    depth = disparity_to_depth(np.array([20, 10, 5]), K[0, 0], baseline)
+    points = backproject(u, v, depth, K)
+    np.testing.assert_array_equal(points, [[10, 5, 50], [-5, -10, 100], [0, 0, 200]])
+
+    for center_x, columns in ((0, u), (baseline, [30, 15, 25])):
+        projected = (points - [center_x, 0, 0]) @ K.T
+        pixels = projected[:, :2] / projected[:, 2:]
+        np.testing.assert_array_equal(pixels, np.column_stack((columns, v)))
+
+
+def test_backprojection_preserves_missing_samples_and_rejects_broadcasting():
+    u = np.array([1, 2])
+    z = np.array([np.nan, 3.0])
+    points = backproject(u, u, z, np.eye(3))
+    assert np.isnan(points[0]).all()
+    np.testing.assert_array_equal(points[1], [6, 6, 3])
+    with pytest.raises(ValueError, match="coordinate"):
+        backproject(u, u, z[:, None], np.eye(3))
+    with pytest.raises(ValueError, match="focal"):
+        backproject(u, u, z, np.diag([1, 0, 1]))
+
+
+def test_world_coordinates_include_the_rectified_translation():
+    left = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    rect = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    translation = rect @ np.array([2, 3, 10])
+    # World origin and (1, 2, 3) project to (2, 3, 10) and (0, 4, 13)
+    # in the original left camera, before the quarter turn about X.
+    points = np.array([[2, -10, 3], [0, -13, 4]])
+    for t in (translation, translation[:, None]):
+        world = to_world(points, rect @ left, t)
+        np.testing.assert_array_equal(world, [[0, 0, 0], [1, 2, 3]])
+
+
+def test_integer_disparity_bounds():
     assert disparity_range(1000.0, (90.0, 210.0), 20) == (5, 11)
     with pytest.raises(ValueError):
         disparity_range(1000.0, (1.0, 2.0), 20)
-    np.testing.assert_equal(
-        disparity_to_depth(np.array([0, np.nan, -1, 20]), 100.0, 10.0),
-        [np.nan, np.nan, np.nan, 50.0],
-    )
+
+
+def test_error_metrics_exclude_missing_values():
     assert error_metrics(np.array([1, 3, np.nan]), np.array([1, 1, 1]), 1) == {
         "mae": 1,
         "rmse": np.sqrt(2),

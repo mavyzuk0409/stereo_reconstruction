@@ -3,3 +3,4 @@ pillow>=13.0.0
 numpy>=2.5.5
 opencv-python>=5.1.0.95
 numba>=0.68.1
+open3d==0.19.0

@@ -7,3 +7,4 @@ Requires-Dist: pillow>=13.0.0
 Requires-Dist: numpy>=2.5.5
 Requires-Dist: opencv-python>=5.1.0.95
 Requires-Dist: numba>=0.68.1
+Requires-Dist: open3d==0.19.0

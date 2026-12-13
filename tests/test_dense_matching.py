@@ -18,7 +18,7 @@ from stereo.matching.graphcut import (
 )
 from stereo.matching.maxflow import minimum_cut
 from stereo.matching.sgm import _advance, sgm_labels
-from stereo.matching.ssd import best_labels, disparity_pixels
+from stereo.matching.ssd import best_labels, disparity_pixels, stereo_ssd
 
 
 def test_depth_limits_include_both_endpoints_and_respect_image_width():
@@ -95,6 +95,11 @@ def test_ssd_matches_direct_sums_across_strips(
             delta = reference[ref].astype(np.int64) - target[match]
             expected[v, u, k] = np.sum(delta**2)
     np.testing.assert_array_equal(costs, expected, strict=True)
+    # The streamed bidirectional search must minimize the same direct sums.
+    dl, dr = stereo_ssd(left, right, left_valid, right_valid, (2, 9), window)
+    direct = (np.argmin(expected, axis=2) + 2).astype(np.float32)
+    direct[expected.min(axis=2) == INVALID] = np.nan
+    np.testing.assert_array_equal(dl if direction == 1 else dr, direct, strict=True)
 
 
 def test_largest_window_on_real_dark_and_bright_regions(real_gray, tmp_path):
@@ -109,6 +114,12 @@ def test_largest_window_on_real_dark_and_bright_regions(real_gray, tmp_path):
     assert np.count_nonzero(costs != INVALID) == 1
     assert costs[31, 32, 0] == np.sum(delta**2)
     assert 63**2 * 255**2 < INVALID <= np.iinfo(np.int32).max
+    dl, dr = stereo_ssd(dark, bright, valid, valid, (1, 2), 63)
+    assert np.isfinite(dl).sum() == np.isfinite(dr).sum() == 1
+    assert dl[31, 32] == dr[31, 31] == 1
+    valid[:] = False
+    for result in stereo_ssd(dark, bright, valid, valid, (1, 2), 63):
+        assert np.isnan(result).all()
 
 
 @pytest.mark.parametrize(
@@ -378,8 +389,40 @@ def test_expansion_matches_every_binary_assignment(real_gray):
         assert len(history) == 4 or history[-1] == history[-2]
 
 
-def test_consistency_checks_sign_boundaries_and_occlusion():
-    left = np.array([[1, 1, 2, 1, 2, 2]], dtype=float)
-    right = np.array([[1, 1, 2, np.nan, 1, 1]])
-    expected = np.array([[np.nan, 1, np.nan, np.nan, 2, np.nan]])
+def test_reverse_match_checks_the_same_row_and_rejects_occlusion():
+    # u = 0 would wrap to the final column. Of u = 1 and 2, only the
+    # disparity selected at right column 0 agrees on each scanline.
+    left = np.array([[1, 1, 2, 1], [1, 1, 2, 1]], dtype=np.uint8)
+    right = np.array([[1, 0, 1, 1], [2, 0, 2, 1]], dtype=np.uint8)
+    expected = [[np.nan, 1, np.nan, 1], [np.nan, np.nan, 2, np.nan]]
     np.testing.assert_equal(consistent_disparity(left, right, 0), expected)
+
+
+def test_consistency_rounds_only_the_lookup_and_includes_the_tolerance():
+    left = np.array([[0, 0, 1.25, 1.75, 1.25]])
+    right = np.array([[0, 1.5, 0, 1.51, 0]])
+    expected = [[np.nan, np.nan, 1.25, 1.75, np.nan]]
+    np.testing.assert_equal(consistent_disparity(left, right, 0.25), expected)
+
+    # The signed difference is -1 even for unsigned inputs.
+    actual = consistent_disparity(
+        np.array([[0, 1]], np.uint8), np.array([[2, 0]], np.uint8), 1
+    )
+    np.testing.assert_equal(actual, [[np.nan, 1]])
+
+
+def test_invalid_disparities_never_pass_or_produce_invalid_indices():
+    left = np.array([[np.inf, -np.inf, np.nan, -1, 0, 1e30, 1, 1, 1, 1]])
+    right = np.array([[1, 1, 1, 1, 1, np.nan, np.inf, 0, -1, 1]])
+    with np.errstate(all="raise"):
+        assert np.isnan(consistent_disparity(left, right, 2)).all()
+
+
+def test_consistency_requires_aligned_maps_and_a_finite_nonnegative_tolerance():
+    row = np.array([[0, 1]])
+    for other in (row.T, row[0]):
+        with pytest.raises(ValueError, match="shape"):
+            consistent_disparity(row, other, 0)
+    for tolerance in (-1, np.inf, np.nan):
+        with pytest.raises(ValueError, match="tolerance"):
+            consistent_disparity(row, row, tolerance)

@@ -32,7 +32,7 @@ from .matching.cost import build_cost_volume
 from .matching.disparity_range import disparity_range
 from .matching.graphcut import graphcut_labels
 from .matching.sgm import sgm_labels
-from .matching.ssd import best_labels, disparity_pixels
+from .matching.ssd import disparity_pixels, stereo_ssd
 from .visualization.export import save_json, write_ply
 from .visualization.plot import plot_reprojection, save_map
 
@@ -41,9 +41,9 @@ from .visualization.plot import plot_reprojection, save_map
 class Settings:
     """Parameters in pixel, intensity and millimetre units."""
 
-    methods: tuple[str, ...] = ("ssd", "sgm", "graphcut")
+    methods: tuple[str, ...] = ("ssd",)
     window: int = 5
-    depth_mm: tuple[float, float] | None = None
+    depth_mm: tuple[float, float] | None = (750.0, 10_000.0)
     lr_tolerance_px: float = 1
     max_sweeps: int = 2
     p1_per_pixel: int = 8
@@ -147,15 +147,23 @@ def _peak_rss_bytes() -> int:
     return int(peak if sys.platform == "darwin" else peak * 1024)
 
 
+def _estimate_ssd(scratch, gray, masks, limits, window):
+    """Time the joint search, including its on-the-fly window costs."""
+    started = time.perf_counter()
+    left, right = stereo_ssd(*gray, *masks, limits, window)
+    elapsed = time.perf_counter() - started
+    np.save(scratch / "left_ssd.npy", left)
+    np.save(scratch / "right_ssd.npy", right)
+    return elapsed, _peak_rss_bytes()
+
+
 def _estimate_method(method, scratch, shape, side, limits, settings):
     """Measure each direction/method in a fresh process, including its mapped pages."""
     costs = np.memmap(scratch / "costs.bin", dtype=np.int32, mode="r", shape=shape)
     area = settings.window**2
     started = time.perf_counter()
     history = None
-    if method == "ssd":
-        labels = best_labels(costs)
-    elif method == "sgm":
+    if method == "sgm":
         labels = sgm_labels(
             costs,
             settings.p1_per_pixel * area,
@@ -176,15 +184,15 @@ def _estimate_method(method, scratch, shape, side, limits, settings):
 def _match_direction(
     scratch, gray, masks, direction, limits, settings, timings, histories
 ):
-    """Share window SSD between SSD/SGM; use Eq. (15.41)'s pixel data term for graph cut."""
+    """Build window costs for SGM and pixel costs for Eq. (15.41)."""
     side = "left" if direction == 1 else "right"
     i = 0 if direction == 1 else 1
-    np.save(scratch / f"{side}_gray.npy", gray[i])
-    groups = {}
+    if "graphcut" in settings.methods:
+        np.save(scratch / f"{side}_gray.npy", gray[i])
     for method in settings.methods:
+        if method == "ssd":
+            continue
         window = 1 if method == "graphcut" else settings.window
-        groups.setdefault(window, []).append(method)
-    for window, methods in groups.items():
         started = time.perf_counter()
         costs = build_cost_volume(
             gray[i],
@@ -199,21 +207,20 @@ def _match_direction(
         shape = costs.shape
         del costs
         cost_seconds = time.perf_counter() - started
-        for method in methods:
-            print(f"{side}: {method}", flush=True)
-            with ProcessPoolExecutor(
-                max_workers=1, mp_context=multiprocessing.get_context("spawn")
-            ) as executor:
-                elapsed, peak, history = executor.submit(
-                    _estimate_method, method, scratch, shape, side, limits, settings
-                ).result()
-            timings[method]["matching_seconds"] += elapsed
-            timings[method]["cost_seconds"] += cost_seconds
-            timings[method]["peak_worker_rss_bytes"] = max(
-                timings[method]["peak_worker_rss_bytes"], peak
-            )
-            if history is not None:
-                histories[side] = history
+        print(f"{side}: {method}", flush=True)
+        with ProcessPoolExecutor(
+            max_workers=1, mp_context=multiprocessing.get_context("spawn")
+        ) as executor:
+            elapsed, peak, history = executor.submit(
+                _estimate_method, method, scratch, shape, side, limits, settings
+            ).result()
+        timings[method]["matching_seconds"] += elapsed
+        timings[method]["cost_seconds"] += cost_seconds
+        timings[method]["peak_worker_rss_bytes"] = max(
+            timings[method]["peak_worker_rss_bytes"], peak
+        )
+        if history is not None:
+            histories[side] = history
         (scratch / "costs.bin").unlink()
 
 
@@ -221,8 +228,7 @@ def _compute(output, settings, reference_paths):
     images, masks, K, baseline, observed = _prepare_pair(output)
     focal_baseline = K[0, 0] * baseline
     height, width = masks[0].shape
-    # Default to the measured board's depth neighbourhood; other scene
-    # depths require an explicit physical search interval.
+    # Only the explicit board experiment derives limits from observed corners.
     if settings.depth_mm is None:
         limits = (
             max(1, int(np.floor(observed.min())) - 2),
@@ -254,13 +260,29 @@ def _compute(output, settings, reference_paths):
     rows = []
     with tempfile.TemporaryDirectory(dir=output, prefix="work-") as temporary:
         scratch = Path(temporary)
+        # SGM stores one cost volume and one partial sum. Graph cut reuses
+        # the scratch space later. The bidirectional SSD search needs neither.
+        volume_count = (
+            2 if "sgm" in settings.methods else int("graphcut" in settings.methods)
+        )
         volume_bytes = height * width * (limits[1] - limits[0] + 1) * 4
-        if shutil.disk_usage(scratch).free < volume_bytes * (
-            1 + ("sgm" in settings.methods)
-        ):
-            raise OSError(
-                "Insufficient disk space for matching volumes; choose a narrower depth interval."
-            )
+        required = volume_count * volume_bytes
+        if required:
+            print(f"Temporary matching volumes: {required / 1e9:.2f} GB", flush=True)
+            if shutil.disk_usage(scratch).free < required:
+                raise OSError(
+                    "Insufficient space for matching volumes. Narrow --depth-mm."
+                )
+        if "ssd" in settings.methods:
+            print("left and right: ssd", flush=True)
+            with ProcessPoolExecutor(
+                max_workers=1, mp_context=multiprocessing.get_context("spawn")
+            ) as executor:
+                elapsed, peak = executor.submit(
+                    _estimate_ssd, scratch, gray, masks, limits, settings.window
+                ).result()
+            timings["ssd"]["matching_seconds"] = elapsed
+            timings["ssd"]["peak_worker_rss_bytes"] = peak
         for direction in (1, -1):
             _match_direction(
                 scratch, gray, masks, direction, limits, settings, timings, histories
@@ -276,7 +298,7 @@ def _compute(output, settings, reference_paths):
             depth = disparity_to_depth(disparity, K[0, 0], baseline)
             for quantity, values in (("disparity", disparity), ("depth", depth)):
                 np.save(folder / f"{quantity}.npy", values)
-                save_map(folder / f"{quantity}.png", values, ranges[quantity])
+                save_map(folder / f"{quantity}.png", values, ranges[quantity], quantity)
             write_ply(folder / "pointcloud.ply", depth, images[0], K)
             valid_count = int(np.count_nonzero(np.isfinite(disparity)))
             rows.append(
@@ -303,7 +325,14 @@ def _compute(output, settings, reference_paths):
             "python": platform.python_version(),
             "versions": {
                 p: version(p)
-                for p in ("numpy", "numba", "opencv-python", "pillow", "matplotlib")
+                for p in (
+                    "numpy",
+                    "numba",
+                    "opencv-python",
+                    "pillow",
+                    "matplotlib",
+                    "open3d",
+                )
             },
         },
     )

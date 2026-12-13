@@ -20,7 +20,7 @@ def compare_methods(
             row["method"]: output / row["method"] / f"{quantity}.npy" for row in rows
         }
         plot_comparison(
-            folder / f"{quantity}_comparison.png", maps, ranges[quantity], unit
+            folder / f"{quantity}_comparison.png", maps, ranges[quantity], quantity
         )
         reference = references.get(quantity)
         for row in rows:

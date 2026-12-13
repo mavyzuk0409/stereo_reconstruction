@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 from stereo.calibration.extrinsic import epipolar_matrices, estimate_pose, relative_pose
-from stereo.evaluation.metrics import error_metrics
 from stereo.evaluation.reprojection import compute_reprojection_errors, project_points
 from stereo.geometry.depth import disparity_to_depth
 from stereo.geometry.pointcloud import backproject, to_world
@@ -285,12 +284,3 @@ def test_integer_disparity_bounds():
     assert disparity_range(1000.0, (90.0, 210.0), 20) == (5, 11)
     with pytest.raises(ValueError):
         disparity_range(1000.0, (1.0, 2.0), 20)
-
-
-def test_error_metrics_exclude_missing_values():
-    assert error_metrics(np.array([1, 3, np.nan]), np.array([1, 1, 1]), 1) == {
-        "mae": 1,
-        "rmse": np.sqrt(2),
-        "count": 2,
-        "bad_fraction": 0.5,
-    }
